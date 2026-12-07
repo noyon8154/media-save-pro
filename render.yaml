@@ -1,0 +1,13 @@
+# Optional Render Blueprint (New + > Blueprint). You can also create the service manually, see README_BN.md.
+services:
+  - type: web
+    name: noyonx-media-save-pro
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: TRUST_PROXY
+        value: "1"
+      - key: MAX_CONCURRENT
+        value: "1"

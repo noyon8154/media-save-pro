@@ -1,91 +1,101 @@
-# NoyonX Video Downloader
+# NoyonX Media Save Pro — বাংলা গাইড
 
-Self-hosted web application for analyzing and downloading media that you own or are authorized to save. It uses the open-source **yt-dlp** project for supported extractor metadata and downloads, and **FFmpeg** (through yt-dlp's post-processing) for audio extraction/merging.
+যে ভিডিও/মিডিয়া আপনার নিজের বা ডাউনলোডের অনুমতি আছে, সেগুলো সেভ করার ওয়েব অ্যাপ ও API। ভেতরে **yt-dlp** ও **FFmpeg** ব্যবহার হয়।
 
-## Included
-- Responsive dark NoyonX web UI
-- URL analysis: title, thumbnail, duration, extractor and available formats
-- Best available / up-to quality selector (144p–4K when available)
-- MP4-preferred video download and MP3 audio extraction
-- Download queue, concurrency limit, live progress, speed and ETA
-- Cancel jobs; yt-dlp `--continue` and `.part` files support resuming interrupted transfers when the same job is restarted by the downloader
-- Recent download history
-- API key option, rate limiting, URL validation and private-network address blocking
+> ⚠️ শুধু নিজের বা অনুমতিপ্রাপ্ত কনটেন্ট ডাউনলোড করুন। এই অ্যাপ DRM, লগইন, প্রাইভেট কনটেন্ট বা প্ল্যাটফর্মের সুরক্ষা **বাইপাস করে না**।
 
-## Requirements
-- Node.js 20+
-- Python 3.10+ (for yt-dlp installation; current yt-dlp releases may require Python 3.10+)
-- yt-dlp (install from the official GitHub repository)
-- FFmpeg + ffprobe (required for merging separate video/audio streams and MP3 conversion)
+## কী কী আছে
+- রেসপন্সিভ NoyonX UI (মোবাইল + ডেস্কটপ)
+- লিংক বিশ্লেষণ, কোয়ালিটি বাছাই (Best থেকে 144p–4K, যতটা সোর্সে আছে), MP4 ভিডিও ও MP3 অডিও
+- ডাউনলোড কিউ, লাইভ প্রগ্রেস/স্পিড/ETA, Cancel ও Resume (সর্বোচ্চ ৩ বার)
+- ডাউনলোড হিস্ট্রি শুধু **আপনার ব্রাউজারে** থাকে (অন্যরা দেখতে পায় না)
+- নিরাপত্তা: শুধু অনুমোদিত ডোমেইন, SSRF সুরক্ষা (localhost/private IP/অনিরাপদ রিডাইরেক্ট ব্লক), প্রতি IP রেট লিমিট, কিউ ও প্রতি IP জব লিমিট, ফাইল সাইজ/সময়/ভিডিও দৈর্ঘ্য লিমিট, নিরাপদ এরর মেসেজ (সার্ভারের পাথ/ভেতরের এরর দেখায় না)
 
-Official projects:
-- yt-dlp: https://github.com/yt-dlp/yt-dlp
-- FFmpeg: https://github.com/FFmpeg/FFmpeg
+## অনুমোদিত সাইট (ডিফল্ট)
+`youtube.com, youtu.be, facebook.com, fb.watch, instagram.com, tiktok.com, twitter.com, x.com, vimeo.com`
+`ALLOWED_HOSTS` দিয়ে বদলানো যায়। তালিকায় থাকা মানেই কাজ করবে — এমন নিশ্চয়তা নেই (নিচে "সীমাবদ্ধতা" দেখুন)।
 
-This project does **not** bundle third-party binaries. Install them from official sources and follow their licenses. yt-dlp and FFmpeg are tools, not a hosted universal download API; the NoyonX server invokes the local yt-dlp executable.
+---
 
-## Termux (Android)
+## Render-এ ডিপ্লয় (Free Web Service + Docker)
+
+1. কোড GitHub-এ পুশ করুন (`render-deploy-fix` ব্রাঞ্চ মার্জ করুন বা সরাসরি ডিপ্লয় করুন)।
+2. [dashboard.render.com](https://dashboard.render.com) → **New +** → **Web Service** → আপনার `media-save-pro` রিপো সিলেক্ট করুন।
+3. সেটিংস:
+   - **Language/Runtime:** `Docker` (Render নিজেই `Dockerfile` ধরবে)
+   - **Branch:** `render-deploy-fix` (অথবা `main`, মার্জের পর)
+   - **Instance Type:** `Free`
+   - **Health Check Path:** `/api/health`
+4. **Environment Variables** (সব ঐচ্ছিক — কিছু না দিলেও চলবে):
+
+   | নাম | ডিফল্ট | কাজ |
+   |---|---|---|
+   | `PORT` | Render নিজে দেয় | **নিজে সেট করবেন না** |
+   | `TRUST_PROXY` | `1` | Render-এ `1` ই ঠিক |
+   | `ALLOWED_HOSTS` | উপরের তালিকা | অনুমোদিত ডোমেইন (কমা দিয়ে) |
+   | `MAX_CONCURRENT` | `1` | একসাথে কয়টি ডাউনলোড (Free-তে ১ রাখুন) |
+   | `MAX_QUEUE` | `10` | কিউতে সর্বোচ্চ জব |
+   | `MAX_JOBS_PER_IP` | `2` | প্রতি IP সর্বোচ্চ চলমান জব |
+   | `MAX_FILESIZE_MB` | `200` | সর্বোচ্চ ফাইল সাইজ |
+   | `MAX_DURATION_SEC` | `3600` | সর্বোচ্চ ভিডিও দৈর্ঘ্য |
+   | `DOWNLOAD_TIMEOUT_SEC` | `900` | একটি ডাউনলোডের সময়সীমা |
+   | `JOB_TTL_MIN` | `30` | ফাইল কতক্ষণ থাকবে |
+   | `RATE_LIMIT_ANALYZE` / `RATE_LIMIT_DOWNLOAD` | `12` / `8` | প্রতি IP, ১০ মিনিটে |
+   | `API_KEY` | খালি | সেট করলে API-তে `x-api-key` হেডার লাগবে (পাবলিক সাইটে সাধারণত খালি রাখুন) |
+
+5. **Create Web Service** চাপুন। প্রথম বিল্ডে কয়েক মিনিট লাগে।
+6. ডিপ্লয় শেষে `https://আপনার-সার্ভিস.onrender.com/api/health` খুলুন — `{"ok":true,...}` আসলে ঠিক আছে।
+
+> বিকল্প: রিপোতে `render.yaml` আছে — **New + → Blueprint** দিয়েও ডিপ্লয় করা যায়।
+
+### yt-dlp আপডেট
+সাইটগুলো প্রায়ই বদলায়, তাই yt-dlp-ও আপডেট দরকার। Render → **Manual Deploy → Clear build cache & deploy** দিলে নতুন yt-dlp ইনস্টল হয়।
+
+---
+
+## ⚠️ Render Free-এর সীমাবদ্ধতা (গুরুত্বপূর্ণ)
+- **ফাইলসিস্টেম স্থায়ী নয়।** ডাউনলোড করা ফাইল `/tmp`-এ থাকে; রিস্টার্ট, নতুন ডিপ্লয় বা স্পিন-ডাউনে **মুছে যায়**। এছাড়া অ্যাপ নিজেই `JOB_TTL_MIN` মিনিট পর ফাইল মুছে দেয়। তাই ডাউনলোড শেষ হলেই "Save file" চেপে ফাইল নামিয়ে নিন।
+- **স্পিন-ডাউন:** ১৫ মিনিট কেউ না ঢুকলে সার্ভিস ঘুমিয়ে যায়; প্রথম রিকোয়েস্টে ~১ মিনিট লাগতে পারে। চলমান জবও হারাতে পারে।
+- মেমোরি ৫১২ MB, তাই `MAX_CONCURRENT=1` ও ছোট ফাইল লিমিট রাখুন।
+- **YouTube/Facebook/Instagram/TikTok** প্রায়ই ডেটা-সেন্টার IP (Render সহ) ব্লক করে বা "bot নই প্রমাণ করুন/লগইন করুন" চায়। এই অ্যাপ লগইন/কুকি দিয়ে সেই সুরক্ষা পার করার চেষ্টা **করে না**, তাই এসব সাইটের অনেক লিংকে এরর আসতে পারে। কোন সাইট আসলে কাজ করছে তা ডিপ্লয়ের পর নিজে পরীক্ষা করুন।
+- ইন-মেমরি কিউ: রিস্টার্ট হলে চলমান জব হারায়।
+
+---
+
+## লোকাল / Termux
 ```bash
 pkg update -y && pkg upgrade -y
 pkg install nodejs-lts python ffmpeg -y
 python -m pip install -U yt-dlp
-cd noyonx-video-downloader
 npm install
 cp .env.example .env
-# For Termux, use HOST=0.0.0.0 in .env if you need LAN access; localhost works on the same phone.
-npm start
+npm start     # http://127.0.0.1:3000
 ```
-Open `http://127.0.0.1:3000` in the phone browser.
+অথবা `bash START_TERMUX.sh`। Windows: Node.js, Python 3, FFmpeg ইনস্টল করে `py -m pip install -U yt-dlp`, `npm install`, `npm start`।
 
-If Termux does not provide `nodejs-lts`, use `pkg install nodejs`.
-
-## Windows
-1. Install Node.js LTS, Python 3 and FFmpeg; ensure `node`, `python`, `yt-dlp`, `ffmpeg` and `ffprobe` are on PATH.
-2. In PowerShell, open this folder and run:
-```powershell
-py -m pip install -U yt-dlp
-npm install
-Copy-Item .env.example .env
-npm start
-```
-3. Open `http://127.0.0.1:3000`.
-
-## Configuration
-Copy `.env.example` to `.env` and set values. This app does not load `.env` automatically; either export variables in your shell or start with a dotenv loader. Easiest cross-platform option:
+লোকালি Docker:
 ```bash
-npm install dotenv
+docker build -t noyonx .
+docker run --rm -p 3000:10000 -e PORT=10000 noyonx
 ```
-Then add `import 'dotenv/config';` as the first line of `server.js`.
-
-For public hosting:
-- Set a long random `API_KEY` and keep it secret.
-- Set `HOST=127.0.0.1` behind a reverse proxy where possible.
-- Set `ALLOWED_HOSTS` to domains you explicitly trust.
-- Add HTTPS, authentication, storage quotas, job expiry, monitoring and a firewall.
-- Do not run this as an unrestricted public proxy/downloader. Shared public deployments need abuse controls and legal review.
 
 ## API
-All endpoints are under `/api`. If `API_KEY` is set, send `x-api-key: YOUR_KEY`.
+সব এন্ডপয়েন্ট `/api`-এর অধীনে (`API_KEY` সেট থাকলে `x-api-key` হেডার লাগবে; health, config ও ফাইল ডাউনলোড বাদে)।
 
-- `GET /api/health` — service status
-- `POST /api/analyze` JSON `{ "url": "https://..." }` — metadata and formats
-- `POST /api/download` JSON `{ "url": "https://...", "title": "...", "quality": "1080", "audioOnly": false }` — create job
-- `GET /api/jobs/:id` — progress/status
-- `POST /api/jobs/:id/cancel` — cancel
-- `GET /api/jobs/:id/file` — download completed file
-- `GET /api/history` — recent history
-- `DELETE /api/history` — clear history
+- `GET /api/health` — স্ট্যাটাস
+- `GET /api/config` — অনুমোদিত ডোমেইন ও লিমিট
+- `POST /api/analyze` `{ "url": "https://..." }` — মেটাডেটা ও ফরম্যাট
+- `POST /api/download` `{ "url": "...", "title": "...", "quality": "best|144|...|2160", "audioOnly": false }` → `202 { id }`
+- `GET /api/jobs/:id` — প্রগ্রেস
+- `POST /api/jobs/:id/cancel`, `POST /api/jobs/:id/retry`
+- `GET /api/jobs/:id/file` — সম্পন্ন ফাইল
 
-## Notes / limitations
-- Quality choices are capped by formats actually provided by the source. A 4K option does not create 4K from a lower-resolution source.
-- Separate video/audio merging and MP3 conversion require FFmpeg.
-- Some sites may be unsupported, region-restricted or require permissions. DRM, paywalls, private content and access controls are not bypassed. Do not use browser cookies or credentials to access content without authorization.
-- Job state is in memory; a server restart clears active job status. Completed files and history are stored locally. A production version should use Redis/SQLite/PostgreSQL and durable job workers.
-- Browser download progress after clicking Save is controlled by the browser. Server-side progress is shown in the job panel.
-- For very large files, configure disk space, reverse-proxy timeouts and download retention.
+## টেস্ট চালানো
+```bash
+npm install
+npm run check   # সিনট্যাক্স চেক
+npm test        # স্বয়ংক্রিয় টেস্ট (fake yt-dlp দিয়ে, ইন্টারনেট লাগে না)
+```
 
-## License
-NoyonX starter application source: MIT (see LICENSE). yt-dlp, FFmpeg and their dependencies are separate projects with their own licenses and must be installed separately.
-
-### Resume / concurrent fragments
-Failed or cancelled jobs can be resumed from the same job panel; the server reuses the same output template and yt-dlp's partial `.part` file with `--continue`. Fragmented HLS/DASH sources can use up to four concurrent fragments (`--concurrent-fragments 4`). A source that does not support byte ranges/fragments may not support resume or parallel transfer.
+## লাইসেন্স
+MIT (LICENSE দেখুন)। yt-dlp ও FFmpeg আলাদা প্রকল্প, নিজ নিজ লাইসেন্সে।

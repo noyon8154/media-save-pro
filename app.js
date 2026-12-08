@@ -66,7 +66,8 @@ async function loadConfig() {
       const i = document.createElement('i'); i.style.background = b ? b[2] : '#9aa7c7';
       s.append(i, document.createTextNode(label)); box.append(s);
     });
-    $('limits').textContent = `Max ${config.maxFilesizeMB} MB · up to ${config.maxDurationMin} min · files are deleted ${config.fileTtlMin} min after they are ready.`;
+    if (config.extractorCount > 50) { const m = document.createElement('span'); m.className = 'plat'; const mi = document.createElement('i'); mi.style.background = '#9aa7c7'; m.append(mi, document.createTextNode(`+${config.extractorCount} more sites`)); box.append(m); }
+    $('limits').textContent = `Max ${bytes(config.maxFilesizeMB * 1024 * 1024)} · up to ${config.maxDurationMin} min · files are deleted ${config.fileTtlMin} min after they are ready.`;
   } catch (e) { /* config is optional: the page still works */ }
 }
 

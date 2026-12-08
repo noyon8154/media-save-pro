@@ -27,6 +27,9 @@ npm run check && npm test
 `GET /api/health` · `GET /api/config` · `POST /api/analyze` · `POST /api/download` · `GET /api/jobs/:id` · `POST /api/jobs/:id/cancel` · `POST /api/jobs/:id/retry` · `GET /api/jobs/:id/file`
 
 ## Security model
-HTTPS-only URLs on an explicit domain allowlist; IP literals, localhost, private/link-local ranges and unsafe redirects are blocked; per-IP rate limits, queue and per-IP job limits; file-size, duration and time limits; temp files auto-deleted; only `index.html`, `style.css`, `app.js` are served; user input never reaches a shell (arguments are passed as an array after `--`); raw yt-dlp errors are never returned to clients.
+HTTPS-only URLs to any public site yt-dlp supports (`/api/extractors` lists them; optional `RESTRICT_HOSTS`/`BLOCKED_HOSTS`); all yt-dlp/ffmpeg traffic is forced through a built-in egress filter proxy (HTTPS 443, public IPs only, DNS pinned); IP literals, localhost, private/link-local ranges and unsafe redirects are blocked; per-IP rate limits, queue and per-IP job limits; file-size, duration and time limits; temp files auto-deleted; only `index.html`, `style.css`, `app.js` are served; user input never reaches a shell (arguments are passed as an array after `--`); raw yt-dlp errors are never returned to clients.
 
 MIT licensed.
+
+
+**Limits:** default max file size is 1 GB (`MAX_FILESIZE_MB=1024`). **Updating yt-dlp:** rebuild the image (Render: *Clear build cache & deploy*) or let the built-in updater run (`YTDLP_AUTO_UPDATE_HOURS`, default 24). Playlists stay disabled.

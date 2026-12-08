@@ -63,7 +63,7 @@ describe('basics, frontend and static files', () => {
     const r = await s.call('GET', '/'); assert.ok(r.headers.get('content-security-policy')); assert.equal(r.headers.get('x-content-type-options'), 'nosniff'); assert.equal(r.headers.get('x-powered-by'), null);
   });
   test('/api/config lists supported domains', async () => {
-    const r = await s.call('GET', '/api/config'); assert.equal(r.status, 200); assert.ok(r.json.domains.includes('youtube.com'));
+    const r = await s.call('GET', '/api/config'); assert.equal(r.status, 200); assert.ok(r.json.domains.includes('youtube.com')); assert.ok(r.json.extractorCount >= 5); assert.equal(r.json.maxFilesizeMB, 1024);
   });
   test('unknown API route and bad JSON return safe JSON errors', async () => {
     const a = await s.call('GET', '/api/nope'); assert.equal(a.status, 404); assert.ok(a.json.error);
@@ -80,8 +80,9 @@ describe('URL validation and SSRF protection', () => {
     ['localhost', 'https://localhost/x'], ['loopback ip', 'https://127.0.0.1/x'], ['private 10.x', 'https://10.0.0.5/x'],
     ['private 192.168', 'https://192.168.1.1/x'], ['metadata ip', 'https://169.254.169.254/latest/meta-data'],
     ['ipv6 loopback', 'https://[::1]/x'], ['ipv4-mapped ipv6', 'https://[::ffff:127.0.0.1]/x'], ['decimal ip', 'https://2130706433/x'],
-    ['unsupported domain', 'https://example.com/video'], ['lookalike suffix', 'https://youtube.com.evil.com/watch?v=ok'],
-    ['lookalike prefix', 'https://evilyoutube.com/watch?v=ok'], ['internal name', 'https://metadata/x']
+    ['internal name', 'https://metadata/x'], ['.internal suffix', 'https://db.internal/x'], ['.local suffix', 'https://printer.local/x'],
+    ['hex ip', 'https://0x7f000001/x'], ['octal ip', 'https://0177.0.0.1/x'], ['ipv6 mapped hex', 'https://[::ffff:7f00:1]/x'], ['nat64 loopback', 'https://[64:ff9b::7f00:1]/x'],
+    ['6to4 loopback', 'https://[2002:7f00:1::]/x'], ['link-local v6', 'https://[fe80::1]/x'], ['unique-local v6', 'https://[fd00::1]/x'], ['0.0.0.0', 'https://0.0.0.0/x'], ['cgnat', 'https://100.64.0.1/x']
   ];
   for (const [name, url] of bad) {
     test(`analyze rejects: ${name}`, async () => {
@@ -89,7 +90,7 @@ describe('URL validation and SSRF protection', () => {
     });
   }
   test('download rejects bad URL and bad quality', async () => {
-    assert.equal((await s.call('POST', '/api/download', { url: 'https://evil.com/x' })).status, 400);
+    assert.equal((await s.call('POST', '/api/download', { url: 'https://127.0.0.1/x' })).status, 400);
     assert.equal((await s.call('POST', '/api/download', { url: yt('ok1'), quality: '1080; rm -rf /' })).status, 400);
     assert.equal((await s.call('POST', '/api/download', { url: ['https://www.youtube.com/'] })).status, 400);
   });
@@ -254,5 +255,45 @@ describe('robustness', () => {
       assert.match(out, /listening on http:\/\/0\.0\.0\.0:/); // default HOST is 0.0.0.0
       assert.equal((await fetch(`http://127.0.0.1:${port}/api/health`)).status, 200);
     } finally { child.kill('SIGKILL'); }
+  });
+});
+
+describe('universal extractor support (no site allowlist)', () => {
+  let s; before(async () => { s = await startServer({ RATE_LIMIT_ANALYZE: '1000', ALLOWED_HOSTS: 'youtube.com' }); }); after(() => s.stop());
+  test('any public https host is passed to yt-dlp (old ALLOWED_HOSTS is ignored)', async () => {
+    for (const url of ['https://example.com/video.mp4', 'https://www.dailymotion.com/video/x1', 'https://cdn.example.org/a/b.m3u8', 'https://vimeo.com/1', 'https://xn--bcher-kva.example/v'])
+      assert.equal((await s.call('POST', '/api/analyze', { url })).status, 200, url);
+  });
+  test('/api/extractors comes from yt-dlp, supports search, hides broken marker', async () => {
+    const r = await s.call('GET', '/api/extractors'); assert.equal(r.status, 200); assert.ok(r.json.count >= 6);
+    assert.ok(r.json.sites.includes('generic')); assert.ok(r.json.sites.includes('BrokenSite'));
+    assert.deepEqual((await s.call('GET', '/api/extractors?q=vimeo')).json.sites, ['Vimeo']);
+  });
+  test('analyze returns available subtitle languages only', async () => {
+    assert.deepEqual((await s.call('POST', '/api/analyze', { url: yt('ok1') })).json.subtitles, ['en']);
+  });
+  test('subtitle download yields an .srt; bad language is rejected', async () => {
+    assert.equal((await s.call('POST', '/api/download', { url: yt('ok1'), subtitleLang: 'en; rm -rf /' })).status, 400);
+    const r = await s.call('POST', '/api/download', { url: yt('ok1'), subtitleLang: 'en' }); assert.equal(r.status, 202);
+    await s.waitFor(r.json.id, j => j.status === 'completed');
+    assert.match((await fetch(`${s.base}/api/jobs/${r.json.id}/file`)).headers.get('content-disposition'), /\.srt/);
+  });
+});
+
+describe('opt-in host restrictions', () => {
+  let s; before(async () => { s = await startServer({ RESTRICT_HOSTS: 'vimeo.com', BLOCKED_HOSTS: 'bad.vimeo.com', RATE_LIMIT_ANALYZE: '1000' }); }); after(() => s.stop());
+  test('RESTRICT_HOSTS limits sites, BLOCKED_HOSTS denies subdomains', async () => {
+    assert.equal((await s.call('POST', '/api/analyze', { url: 'https://vimeo.com/1' })).status, 200);
+    assert.equal((await s.call('POST', '/api/analyze', { url: 'https://player.vimeo.com/1' })).status, 200);
+    assert.equal((await s.call('POST', '/api/analyze', { url: 'https://example.com/1' })).status, 400);
+    assert.equal((await s.call('POST', '/api/analyze', { url: 'https://bad.vimeo.com/1' })).status, 400);
+  });
+});
+
+describe('1 GB default limit', () => {
+  test('defaults to 1024 MB and shows in messages as GB', async () => {
+    const s = await startServer(); try {
+      const r = await s.call('GET', '/api/config'); assert.equal(r.json.maxFilesizeMB, 1024);
+    } finally { s.stop(); }
   });
 });

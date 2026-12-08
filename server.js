@@ -7,9 +7,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import dns from 'node:dns/promises';
-import net from 'node:net';
 import { fileURLToPath } from 'node:url';
+import { checkHostname, resolveHost, followRedirects, RedirectBlockedError, startEgressProxy } from './lib/netguard.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const log = (...a) => console.log(new Date().toISOString(), ...a);
@@ -30,29 +29,34 @@ const TRUST_PROXY = num('TRUST_PROXY', 1, 0, 5); // Render has exactly one proxy
 const API_KEY = process.env.API_KEY || '';
 const YTDLP = process.env.YTDLP_PATH || 'yt-dlp';
 
-const DEFAULT_ALLOWED = [
-  'youtube.com', 'youtu.be', 'facebook.com', 'fb.watch',
-  'instagram.com', 'tiktok.com', 'twitter.com', 'x.com', 'vimeo.com'
-];
-const ALLOWED_HOSTS = (process.env.ALLOWED_HOSTS || DEFAULT_ALLOWED.join(','))
-  .split(',').map(s => s.trim().toLowerCase().replace(/^\*?\./, '')).filter(Boolean);
+// Any public HTTPS site that yt-dlp has an extractor for is accepted (no hardcoded site list).
+// Optional operator controls (both empty by default): RESTRICT_HOSTS = opt-in allowlist, BLOCKED_HOSTS = denylist.
+// (The old ALLOWED_HOSTS variable is intentionally ignored so stale values cannot silently restrict the app.)
+const parseHosts = v => String(v || '').split(',').map(x => x.trim().toLowerCase().replace(/^\*?\./, '')).filter(Boolean);
+const RESTRICT_HOSTS = parseHosts(process.env.RESTRICT_HOSTS);
+const BLOCKED_HOSTS = parseHosts(process.env.BLOCKED_HOSTS);
+const FEATURED_SITES = ['youtube.com', 'facebook.com', 'instagram.com', 'tiktok.com', 'x.com', 'vimeo.com']; // display only
+const hostMatches = (host, list) => list.some(d => host === d || host.endsWith('.' + d));
 
 const MAX_CONCURRENT = num('MAX_CONCURRENT', 1, 1, 4);
 const MAX_QUEUE = num('MAX_QUEUE', 10, 0, 100);
 const MAX_JOBS_PER_IP = num('MAX_JOBS_PER_IP', 2, 1, 10);
 const MAX_ANALYZE = num('MAX_ANALYZE', 3, 1, 10);
-const MAX_FILESIZE_MB = num('MAX_FILESIZE_MB', 200, 1, 5000);
+const MAX_FILESIZE_MB = num('MAX_FILESIZE_MB', 1024, 1, 5000);
 const MAX_DURATION_SEC = num('MAX_DURATION_SEC', 3600, 10, 6 * 3600);
-const DOWNLOAD_TIMEOUT_SEC = num('DOWNLOAD_TIMEOUT_SEC', 900, 2, 3600);
+const DOWNLOAD_TIMEOUT_SEC = num('DOWNLOAD_TIMEOUT_SEC', 1800, 2, 3600);
 const ANALYZE_TIMEOUT_SEC = num('ANALYZE_TIMEOUT_SEC', 60, 5, 300);
 const JOB_TTL_MS = num('JOB_TTL_MIN', 30, 0.02, 24 * 60) * 60 * 1000;
 const CLEANUP_INTERVAL_MS = num('CLEANUP_INTERVAL_SEC', 60, 1, 3600) * 1000;
-const MAX_DISK_MB = num('MAX_DISK_MB', 1024, 50, 50000);
+const MAX_DISK_MB = num('MAX_DISK_MB', 4096, 50, 50000);
 const RATE_WINDOW_MS = num('RATE_WINDOW_MIN', 10, 0.05, 1440) * 60 * 1000;
 const RATE_LIMIT = num('RATE_LIMIT', 1500, 10, 100000);
 const RATE_LIMIT_ANALYZE = num('RATE_LIMIT_ANALYZE', 12, 1, 1000);
 const RATE_LIMIT_DOWNLOAD = num('RATE_LIMIT_DOWNLOAD', 8, 1, 1000);
 const MAX_FILESIZE_BYTES = MAX_FILESIZE_MB * 1024 * 1024;
+const sizeLabel = mb => (mb >= 1024 ? `${Math.round((mb / 1024) * 10) / 10} GB` : `${mb} MB`);
+const YTDLP_PIP = process.env.YTDLP_PIP || ''; // set in the Docker image; enables in-place yt-dlp updates
+const YTDLP_UPDATE_HOURS = num('YTDLP_AUTO_UPDATE_HOURS', 24, 0, 24 * 30); // 0 = off
 
 // Render Free has no persistent disk: everything lives in a temp dir and may vanish at any restart.
 const DOWNLOAD_DIR = process.env.DOWNLOAD_DIR ? path.resolve(process.env.DOWNLOAD_DIR) : path.join(os.tmpdir(), 'noyonx-downloads');
@@ -84,7 +88,7 @@ const MSG = {
   SOURCE_RATE: 'The source site is rate-limiting this server. Try again later. / সোর্স সাইট এই সার্ভারকে সাময়িক বন্ধ করেছে।',
   TIMEOUT: 'The operation took too long and was stopped. / অপারেশনটি অনেক সময় নেওয়ায় বন্ধ করা হয়েছে।',
   SERVER_TOOL: 'The download engine is temporarily unavailable. / ডাউনলোড ইঞ্জিন সাময়িকভাবে বন্ধ।',
-  TOO_LARGE: `The file is larger than the ${MAX_FILESIZE_MB} MB limit. Try a lower quality or audio only. / ফাইল ${MAX_FILESIZE_MB} MB সীমার বেশি, কম কোয়ালিটি বা অডিও বেছে নিন।`,
+  TOO_LARGE: `The file is larger than the ${sizeLabel(MAX_FILESIZE_MB)} limit. Try a lower quality or audio only. / ফাইল ${sizeLabel(MAX_FILESIZE_MB)} সীমার বেশি, কম কোয়ালিটি বা অডিও বেছে নিন।`,
   TOO_LONG: `Videos longer than ${Math.round(MAX_DURATION_SEC / 60)} minutes are not allowed. / ${Math.round(MAX_DURATION_SEC / 60)} মিনিটের বেশি লম্বা ভিডিও চলবে না।`,
   LIVE: 'Live streams are not supported. / লাইভ স্ট্রিম সমর্থিত নয়।',
   PLAYLIST: 'Playlists are not supported. Paste a single video link. / প্লেলিস্ট নয়, একটি ভিডিওর লিংক দিন।',
@@ -119,15 +123,6 @@ function classifyError(text) {
 /* ------------------------------------------------------------------ *
  * URL validation / SSRF protection                                    *
  * ------------------------------------------------------------------ */
-const blocked = new net.BlockList();
-for (const [a, p] of [['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.0.0.0', 24], ['192.0.2.0', 24], ['192.168.0.0', 16], ['198.18.0.0', 15], ['198.51.100.0', 24], ['203.0.113.0', 24], ['224.0.0.0', 4], ['240.0.0.0', 4]]) blocked.addSubnet(a, p, 'ipv4');
-for (const [a, p] of [['::', 128], ['::1', 128], ['::ffff:0:0', 96], ['64:ff9b::', 96], ['100::', 64], ['2001:db8::', 32], ['fc00::', 7], ['fe80::', 10], ['ff00::', 8]]) blocked.addSubnet(a, p, 'ipv6');
-const isBlockedIp = ip => {
-  const fam = net.isIPv6(ip) ? 'ipv6' : net.isIPv4(ip) ? 'ipv4' : null;
-  return !fam || blocked.check(ip, fam);
-};
-const hostAllowed = host => ALLOWED_HOSTS.some(d => host === d || host.endsWith('.' + d));
-
 async function validateUrl(raw) {
   if (typeof raw !== 'string' || !raw.trim() || raw.length > 2048) throw new UserError(400, MSG.BAD_URL);
   let u;
@@ -136,37 +131,25 @@ async function validateUrl(raw) {
   if (u.username || u.password) throw new UserError(400, MSG.BAD_URL);
   if (u.port && u.port !== '443') throw new UserError(400, MSG.BAD_HOST);
   const host = u.hostname.toLowerCase().replace(/\.$/, '');
-  if (!host || net.isIP(host) || host.startsWith('[') || host === 'localhost' || !host.includes('.')) throw new UserError(400, MSG.BAD_HOST);
-  if (!hostAllowed(host)) throw new UserError(400, MSG.UNSUPPORTED_SITE);
+  if (!checkHostname(host)) throw new UserError(400, MSG.BAD_HOST);
+  if (hostMatches(host, BLOCKED_HOSTS) || (RESTRICT_HOSTS.length && !hostMatches(host, RESTRICT_HOSTS))) throw new UserError(400, MSG.UNSUPPORTED_SITE);
   if (!SKIP_DNS) {
-    const records = await dns.lookup(host, { all: true }).catch(() => []);
-    if (!records.length) throw new UserError(400, MSG.NO_RESOLVE);
-    if (records.some(r => isBlockedIp(r.address))) throw new UserError(400, MSG.BAD_HOST);
+    const { status } = await resolveHost(host);
+    if (status === 'unresolved') throw new UserError(400, MSG.NO_RESOLVE);
+    if (status === 'blocked') throw new UserError(400, MSG.BAD_HOST);
   }
   return u.href;
 }
 
-// Short-link hosts are resolved manually so every redirect hop is validated.
-const SHORT_HOSTS = new Set(['fb.watch', 'vm.tiktok.com', 'vt.tiktok.com']);
+// Every redirect hop is validated (and connects only to public IPs) before yt-dlp sees the link.
+// Short-link hosts are replaced by their final target; all other links are passed on unchanged.
+const SHORT_HOSTS = new Set(['fb.watch', 'vm.tiktok.com', 'vt.tiktok.com', 't.co', 'bit.ly', 'tinyurl.com', 'is.gd', 'goo.gl', 'lnkd.in']);
 async function resolveShort(urlStr) {
-  let current = urlStr;
-  for (let i = 0; i < 4; i++) {
-    const u = new URL(current);
-    if (!SHORT_HOSTS.has(u.hostname.toLowerCase())) return current;
-    let res;
-    try { res = await fetch(current, { method: 'GET', redirect: 'manual', signal: AbortSignal.timeout(6000), headers: { 'user-agent': 'Mozilla/5.0' } }); }
-    catch { return current; }
-    try { await res.body?.cancel(); } catch { /* ignore */ }
-    const loc = res.headers.get('location');
-    if (res.status >= 300 && res.status < 400 && loc) {
-      let next;
-      try { next = new URL(loc, current).toString(); } catch { throw new UserError(400, MSG.BAD_REDIRECT); }
-      try { current = await validateUrl(next); } catch { throw new UserError(400, MSG.BAD_REDIRECT); }
-      continue;
-    }
-    return current;
-  }
-  throw new UserError(400, MSG.BAD_REDIRECT);
+  if (SKIP_DNS) return urlStr;
+  let final;
+  try { final = await followRedirects(urlStr, { validate: validateUrl }); }
+  catch (e) { if (e instanceof RedirectBlockedError) throw new UserError(400, MSG.BAD_REDIRECT); throw e; }
+  return SHORT_HOSTS.has(new URL(urlStr).hostname.toLowerCase()) ? final : urlStr;
 }
 
 /* ------------------------------------------------------------------ *
@@ -175,6 +158,10 @@ async function resolveShort(urlStr) {
 // Child processes get a minimal environment so secrets (API_KEY, ...) never leak to them.
 const childEnv = { PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin', HOME: process.env.HOME || os.tmpdir(), LANG: 'C.UTF-8', TMPDIR: os.tmpdir() };
 const detached = process.platform !== 'win32';
+// All yt-dlp / ffmpeg traffic is forced through a local filtering proxy (HTTPS only, public IPs only),
+// which covers redirects and secondary media requests that validating the first URL cannot.
+const egress = await startEgressProxy({ log });
+log(`egress filter proxy listening on 127.0.0.1:${egress.port}`);
 let ytDlpVersion; // undefined = not probed yet, false = missing, string = version
 let jsRuntimeFlag = false;
 
@@ -186,7 +173,7 @@ function killTree(child, sig = 'SIGTERM') {
 
 function baseArgs() {
   return ['--ignore-config', '--no-playlist', '--no-warnings', '--no-mtime', '--color', 'never',
-    '--cache-dir', CACHE_DIR, '--socket-timeout', '20', '--retries', '3', '--fragment-retries', '3',
+    '--proxy', egress.url, '--cache-dir', CACHE_DIR, '--socket-timeout', '20', '--retries', '3', '--fragment-retries', '3',
     ...(jsRuntimeFlag ? ['--js-runtimes', 'node'] : [])];
 }
 
@@ -218,6 +205,33 @@ async function probeYtDlp() {
     ytDlpVersion = false;
     log('WARNING: yt-dlp could not be started. Downloads are disabled until it is installed.');
   }
+}
+
+/* ---- supported sites come from yt-dlp itself (nothing is hardcoded) ---- */
+let extractors = { names: [], count: 0, loadedAt: 0 };
+async function loadExtractors() {
+  try {
+    const out = await runYtDlp(['--ignore-config', '--list-extractors'], { timeoutMs: 30000 });
+    const names = [...new Set(out.split(/\r?\n/).map(l => l.replace(/\(CURRENTLY BROKEN\).*$/i, '').trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+    const roots = new Set(names.map(n => n.split(':')[0].toLowerCase()));
+    extractors = { names, count: roots.size, loadedAt: Date.now() };
+    log(`${roots.size} yt-dlp extractors available`);
+  } catch { /* keep the previous list; the service must not break if listing fails */ }
+}
+
+async function updateYtDlp() {
+  if (!YTDLP_PIP || !YTDLP_UPDATE_HOURS) return;
+  if (active > 0) return setTimeout(updateYtDlp, 30 * 60 * 1000).unref(); // never update under a running download
+  const before = ytDlpVersion;
+  await new Promise(resolve => {
+    const c = spawn(YTDLP_PIP, ['install', '--upgrade', '--quiet', '--disable-pip-version-check', 'yt-dlp[default]'], { env: childEnv, stdio: 'ignore', detached, windowsHide: true });
+    const t = setTimeout(() => killTree(c), 5 * 60 * 1000);
+    c.on('error', () => { clearTimeout(t); resolve(); });
+    c.on('close', () => { clearTimeout(t); resolve(); });
+  });
+  await probeYtDlp();
+  if (ytDlpVersion === false) { log('yt-dlp update left no working binary'); } // pip leaves the old install in place on failure
+  else { if (ytDlpVersion !== before) log(`yt-dlp updated ${before} -> ${ytDlpVersion}`); await loadExtractors(); }
 }
 
 const safeBase = s => String(s || '').normalize('NFC').replace(/[\u0000-\u001f\u007f\\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').replace(/^\.+/, '').trim().slice(0, 100) || 'video';
@@ -258,9 +272,12 @@ function startJob(job) {
     '--max-filesize', `${MAX_FILESIZE_MB}M`,
     '--match-filter', `!is_live & duration?<=${MAX_DURATION_SEC}`,
     '--progress', '--progress-template', 'download:NYX|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s',
-    '-f', formatFor(job), '--merge-output-format', 'mp4',
     '-o', path.join(DOWNLOAD_DIR, `${job.id}.%(ext)s`)];
-  if (job.audioOnly) args.push('-x', '--audio-format', 'mp3', '--audio-quality', '0');
+  if (job.subtitleLang) args.push('--skip-download', '--write-subs', '--sub-langs', job.subtitleLang, '--convert-subs', 'srt');
+  else {
+    args.push('-f', formatFor(job), '--merge-output-format', 'mp4');
+    if (job.audioOnly) args.push('-x', '--audio-format', 'mp3', '--audio-quality', '0');
+  }
   args.push('--', job.url);
 
   let child;
@@ -286,12 +303,18 @@ function startJob(job) {
     }
   });
   child.stderr.on('data', d => { stderr = (stderr + d).slice(-4000); });
+  // Disk watchdog: streams of unknown size (HLS/DASH via ffmpeg) report no progress, so measure the files themselves.
+  job.sizeTimer = setInterval(() => {
+    let t = 0; for (const f of jobFiles(job.id)) { try { t += fs.statSync(path.join(DOWNLOAD_DIR, f)).size; } catch { /* ignore */ } }
+    if (t > MAX_FILESIZE_BYTES * 2 + 64 * 1024 * 1024 && !job.failReason) { job.failReason = 'TOO_LARGE'; killTree(child); }
+  }, 3000);
+  job.sizeTimer.unref();
   child.on('error', e => { if (job.child !== child) return; log(`job ${job.id.slice(0, 8)} spawn error: ${e.message}`); finishJob(job, false, MSG.SERVER_TOOL); });
   child.on('close', code => {
     if (job.finished || job.child !== child) return; // stale process from an earlier attempt
     if (job.cancelRequested) { job.status = 'cancelled'; return finishJob(job, false); }
     if (job.failReason) return finishJob(job, false, MSG[job.failReason], true);
-    const re = new RegExp(`^${job.id}\\.[A-Za-z0-9]{2,5}$`);
+    const re = job.subtitleLang ? new RegExp(`^${job.id}\\.[A-Za-z0-9_-]{2,20}\\.srt$`) : new RegExp(`^${job.id}\\.[A-Za-z0-9]{2,5}$`);
     const candidates = jobFiles(job.id).filter(f => re.test(f) && !/\.(part|ytdl|temp)$/.test(f));
     if (code === 0 && candidates.length) {
       const file = candidates.map(f => ({ f, s: fs.statSync(path.join(DOWNLOAD_DIR, f)).size })).sort((a, b) => b.s - a.s)[0];
@@ -310,7 +333,7 @@ function startJob(job) {
 
 function finishJob(job, ok, error, purge = false) {
   if (job.finished) return;
-  job.finished = true; clearTimeout(job.timer); job.child = null;
+  job.finished = true; clearTimeout(job.timer); clearInterval(job.sizeTimer); job.child = null;
   if (job.running) { job.running = false; active = Math.max(0, active - 1); }
   job.status = ok ? 'completed' : (job.status === 'cancelled' ? 'cancelled' : 'error');
   if (error && job.status === 'error') job.error = error;
@@ -345,9 +368,15 @@ app.get(Object.keys(STATIC), (req, res, next) => {
 
 app.get('/api/health', (req, res) => res.json({ ok: true, service: 'NoyonX Media Save Pro', uptime: Math.round(process.uptime()), active, queued: queue.length, ytDlp: typeof ytDlpVersion === 'string' ? ytDlpVersion : (ytDlpVersion === false ? 'unavailable' : 'checking') }));
 app.get('/api/config', (req, res) => res.json({
-  domains: ALLOWED_HOSTS, requiresKey: !!API_KEY, maxFilesizeMB: MAX_FILESIZE_MB,
+  domains: FEATURED_SITES, extractorCount: extractors.count, requiresKey: !!API_KEY, maxFilesizeMB: MAX_FILESIZE_MB,
   maxDurationMin: Math.round(MAX_DURATION_SEC / 60), fileTtlMin: Math.round(JOB_TTL_MS / 60000), maxJobsPerIp: MAX_JOBS_PER_IP
 }));
+
+app.get('/api/extractors', (req, res) => {
+  const q = String(req.query.q || '').toLowerCase().slice(0, 40);
+  const list = q ? extractors.names.filter(n => n.toLowerCase().includes(q)) : extractors.names;
+  res.json({ ytDlp: typeof ytDlpVersion === 'string' ? ytDlpVersion : null, count: extractors.count, matches: list.length, sites: list.slice(0, 200), note: 'Listed by the installed yt-dlp; a listed site is not a guarantee that every link works.' });
+});
 
 const limiter = (limit, windowMs = RATE_WINDOW_MS) => rateLimit({
   windowMs, limit, standardHeaders: 'draft-7', legacyHeaders: false, validate: { xForwardedForHeader: false },
@@ -389,7 +418,8 @@ app.post('/api/analyze', limiter(RATE_LIMIT_ANALYZE), wrap(async (req, res) => {
   res.json({
     id: info.id, title: String(info.title || 'Untitled video').slice(0, 300), thumbnail: thumb,
     duration: info.duration || null, uploader: info.uploader || null,
-    extractor: info.extractor_key || info.extractor || 'Video', formats
+    extractor: info.extractor_key || info.extractor || 'Video', formats,
+    subtitles: Object.keys(info.subtitles || {}).filter(l => /^[A-Za-z0-9_-]{2,20}$/.test(l)).slice(0, 60)
   });
 }));
 
@@ -399,20 +429,23 @@ app.post('/api/download', limiter(RATE_LIMIT_DOWNLOAD), wrap(async (req, res) =>
   const audioOnly = body.audioOnly === true;
   const quality = String(body.quality ?? 'best');
   if (!audioOnly && quality !== 'best' && !QUALITIES.includes(quality)) throw new UserError(400, MSG.BAD_QUALITY);
+  const subtitleLang = body.subtitleLang === undefined || body.subtitleLang === null ? '' : String(body.subtitleLang);
+  if (subtitleLang && !/^[A-Za-z0-9_-]{2,20}$/.test(subtitleLang)) throw new UserError(400, MSG.BAD_QUALITY);
   const url = await resolveShort(await validateUrl(body.url));
   const ip = req.ip || 'unknown';
 
   for (const j of jobs.values()) { // duplicate protection: same person, same video, same options, still running
-    if (j.ip === ip && j.url === url && j.audioOnly === audioOnly && j.quality === quality && (j.status === 'queued' || j.status === 'downloading')) {
+    if (j.ip === ip && j.url === url && j.audioOnly === audioOnly && j.quality === quality && j.subtitleLang === subtitleLang && (j.status === 'queued' || j.status === 'downloading')) {
       return res.status(200).json({ id: j.id, status: j.status, position: queue.indexOf(j) + 1 || null, duplicate: true });
     }
   }
   if (activeForIp(ip) >= MAX_JOBS_PER_IP) throw new UserError(429, MSG.IP_LIMIT);
   if (active >= MAX_CONCURRENT && queue.length >= MAX_QUEUE) throw new UserError(503, MSG.BUSY);
   if (dirSize() > MAX_DISK_MB * 1024 * 1024) throw new UserError(503, MSG.DISK);
+  try { const st = fs.statfsSync(DOWNLOAD_DIR); if (st.bavail * st.bsize < MAX_FILESIZE_BYTES * 1.5) throw new UserError(503, MSG.DISK); } catch (e) { if (e instanceof UserError) throw e; /* statfs unavailable: skip */ }
 
   const id = crypto.randomBytes(16).toString('hex');
-  const job = { id, ip, url, title: safeBase(body.title), audioOnly, quality, status: 'queued', percent: 0, downloaded: 0, total: 0, speed: 0, eta: 0, attempts: 1, createdAt: Date.now(), updatedAt: Date.now(), finished: false, running: false };
+  const job = { id, ip, url, title: safeBase(body.title), audioOnly, quality, subtitleLang, status: 'queued', percent: 0, downloaded: 0, total: 0, speed: 0, eta: 0, attempts: 1, createdAt: Date.now(), updatedAt: Date.now(), finished: false, running: false };
   jobs.set(id, job); queue.push(job); pump();
   res.status(202).json({ id, status: job.status, position: queue.indexOf(job) + 1 || null });
 }));
@@ -497,7 +530,12 @@ setInterval(cleanup, CLEANUP_INTERVAL_MS).unref();
 
 const server = app.listen(PORT, HOST, () => {
   log(`NoyonX Media Save Pro listening on http://${HOST}:${PORT}`);
-  probeYtDlp();
+  probeYtDlp().then(loadExtractors).then(() => {
+    if (YTDLP_PIP && YTDLP_UPDATE_HOURS) {
+      setTimeout(updateYtDlp, 20 * 1000).unref();
+      setInterval(updateYtDlp, YTDLP_UPDATE_HOURS * 3600 * 1000).unref();
+    }
+  });
 });
 server.on('error', e => { log(`Server failed to start: ${e.message}`); process.exit(1); });
 server.keepAliveTimeout = 65000;
